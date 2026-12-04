@@ -1,0 +1,89 @@
+name: GEMM stub images
+
+# Upstream builds the CUTLASS GEMM stub of its Mokka test setup locally and publishes it nowhere.
+# This publishes it, unchanged, in its two modes: "pass", where every GPU holds its target, and
+# "slow", where one GPU never reaches it. The tag prefix keeps upstream's own workflows, which
+# fire on v* tags, from running here.
+on:
+  push:
+    tags: ['gemm-stub-v*.*.*']
+
+concurrency:
+  group: gemm-stub-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}/gemm-stub
+
+jobs:
+  release:
+    name: Build, sign and publish (${{ matrix.mode }})
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read # check out the tag
+      packages: write # push the image
+      id-token: write # keyless signature and provenance
+      attestations: write # store the provenance
+    strategy:
+      matrix:
+        mode: [pass, slow]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - id: tag
+        run: echo "version=${GITHUB_REF_NAME#gemm-stub-}" >> "${GITHUB_OUTPUT}"
+      # The action reports an invalid version and does not fail on it.
+      - id: version
+        uses: loft-sh/github-actions/.github/actions/semver-validation@semver-validation/v1
+        with:
+          version: ${{ steps.tag.outputs.version }}
+      - if: steps.version.outputs.is_valid != 'true'
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          echo "::error::${VERSION} is not a semantic version"
+          exit 1
+      # The stub wraps the production harness, which upstream copies in at build time as well.
+      - run: cp images/cutlass-gemm/entrypoint.sh test/uat/mokka/gemm-stub/entrypoint.sh
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@cad07c2e89fa2edd6e2d7bab4c1aa38e53f76003 # v4.1.1
+        with:
+          cosign-release: v3.0.6
+      - id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: test/uat/mokka/gemm-stub
+          platforms: linux/amd64,linux/arm64
+          provenance: false
+          push: true
+          tags: ${{ env.IMAGE }}:${{ steps.tag.outputs.version }}-${{ matrix.mode }}
+          build-args: |
+            STUB_MODE=${{ matrix.mode }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.tag.outputs.version }}
+      - name: Sign the image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+      - uses: actions/attest-build-provenance@a2bbfa25375fe432b6a289bc6b6cd05ecd0c4c32 # v4.1.0
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+      - name: Report the digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAG: ${{ steps.tag.outputs.version }}-${{ matrix.mode }}
+        run: echo "\`${IMAGE}:${TAG}@${DIGEST}\`" >> "${GITHUB_STEP_SUMMARY}"
